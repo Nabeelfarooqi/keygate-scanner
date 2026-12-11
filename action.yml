@@ -1,0 +1,24 @@
+name: Keygate credential check
+description: Inspect the checked-out commit and return a failing check for recognized private credential formats.
+runs:
+  using: composite
+  steps:
+    - name: Check the local Git tree
+      shell: python
+      run: |
+        import os
+        import pathlib
+        import secrets
+        import subprocess
+        import sys
+
+        # Paths in a PR are untrusted text. Keep them from becoming Actions log commands.
+        marker = secrets.token_hex(32)
+        print(f"::stop-commands::{marker}", flush=True)
+        try:
+            entry = pathlib.Path(os.environ["GITHUB_ACTION_PATH"]) / "keygate.py"
+            code = subprocess.call([sys.executable, "-I", str(entry), "--repo",
+                                    os.environ["GITHUB_WORKSPACE"], "tree", "--revision", "HEAD"])
+        finally:
+            print(f"::{marker}::", flush=True)
+        sys.exit(code)
