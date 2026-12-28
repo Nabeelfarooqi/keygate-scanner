@@ -5,6 +5,7 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+from typing import NamedTuple
 
 from .rules import scan_blob
 
@@ -12,6 +13,7 @@ from .rules import scan_blob
 MAX_BLOB_BYTES = 8 * 1024 * 1024
 MAX_ENTRIES = 100_000
 MAX_FINDINGS = 10_000
+MAX_HISTORY_OBJECTS = 2_000_000
 _MAX_FIELD = 64 * 1024
 _OID = re.compile(rb"(?:[0-9a-f]{40}|[0-9a-f]{64})\Z")
 _BLOBS = {b"100644", b"100755", b"120000"}
@@ -116,20 +118,33 @@ def _metadata(scope, revision):
     raise ScanError("Choose staged, index or tree coverage.")
 
 
-def _read_blob(batch, oid):
+def _read_object(batch, oid):
+    """Return (type, bytes), or (type, None) after discarding an object over the size limit."""
     batch.stdin.write(oid + b"\n")
     batch.stdin.flush()
     header = batch.stdout.readline(160)
     fields = header.rstrip(b"\n").split(b" ")
-    if (not header.endswith(b"\n") or len(fields) != 3 or fields[:2] != [oid, b"blob"]
-            or not fields[2].isdigit()):
+    if not header.endswith(b"\n") or len(fields) != 3 or fields[0] != oid or not fields[2].isdigit():
         raise ScanError("A selected local blob is missing or unreadable.")
-    size = int(fields[2])
-    if size > MAX_BLOB_BYTES:
-        raise ScanError(f"A selected blob exceeds the {MAX_BLOB_BYTES // (1024 * 1024)} MiB limit; coverage is incomplete.")
-    data = batch.stdout.read(size)
-    if len(data) != size or batch.stdout.read(1) != b"\n":
+    size = left = int(fields[2])
+    if size <= MAX_BLOB_BYTES:
+        data = batch.stdout.read(size)
+        left -= len(data)
+    else:
+        data = None
+        while left and (chunk := batch.stdout.read(min(left, 1024 * 1024))):
+            left -= len(chunk)
+    if left or batch.stdout.read(1) != b"\n":
         raise ScanError("Git returned an incomplete blob.")
+    return fields[1], data
+
+
+def _read_blob(batch, oid):
+    kind, data = _read_object(batch, oid)
+    if kind != b"blob":
+        raise ScanError("A selected local blob is missing or unreadable.")
+    if data is None:
+        raise ScanError(f"A selected blob exceeds the {MAX_BLOB_BYTES // (1024 * 1024)} MiB limit; coverage is incomplete.")
     return data
 
 
@@ -152,3 +167,66 @@ def scan_repo(repo: Path, scope: str = "staged", revision: str | None = None):
     except (OSError, OverflowError):
         raise ScanError("The local Git scan could not complete.") from None
     return checked, findings
+
+
+class History(NamedTuple):
+    checked: int  # Distinct file versions and messages read.
+    skipped: int  # File versions over the size limit.
+    findings: list  # [(path, 1-based line, rule ID, full ID of the commit that added it)]
+
+
+def _first_line(repo, args):
+    with _git(repo, args) as proc:
+        return proc.stdout.read().strip().split(b"\n")[0]
+
+
+def _added_in(repo, oid):
+    """The oldest commit that contains this exact file version."""
+    # -m compares a merge with each parent, so edits made only in a merge are found too.
+    with _git(repo, ["log", "--all", "-m", "--reverse", "--topo-order", "--no-abbrev",
+                     "--format=%H", "--find-object=" + oid.decode()]) as proc:
+        return proc.stdout.read().strip().split(b"\n")[0].decode()
+
+
+def scan_history(repo: Path):
+    """Scan every file version and message reachable from any branch, tag or stash.
+
+    Deleting a secret in a later commit leaves the old version in the repository, where
+    anyone who can clone it can still read it.
+    """
+    if _first_line(repo, ["rev-parse", "--is-shallow-repository"]) != b"false":
+        raise ScanError("This is a shallow clone, so older commits are missing. Run: git fetch --unshallow")
+    if not _first_line(repo, ["rev-list", "--all", "--max-count=1"]):
+        raise ScanError("The repository has no commits.")
+    checked = skipped = 0
+    findings = []
+    try:
+        with (_git(repo, ["rev-list", "--objects", "--all"]) as listing,
+              _git(repo, ["cat-file", "--batch"], batch=True) as objects):
+            for count, entry in enumerate(listing.stdout, 1):
+                if count > MAX_HISTORY_OBJECTS:
+                    raise ScanError("The history is too large; coverage is incomplete.")
+                oid, _, name = entry.rstrip(b"\n").partition(b" ")
+                if not _OID.fullmatch(oid):
+                    raise ScanError("Git returned an unsupported history entry.")
+                kind, data = _read_object(objects, oid)
+                if kind == b"tree":
+                    continue
+                if data is None:
+                    skipped += 1
+                    continue
+                checked += 1
+                path = os.fsdecode(name)
+                if kind != b"blob":
+                    # Skip the author and parent lines, so line 1 is the message's first line.
+                    path = f"[{kind.decode()} message]"
+                    data = data.partition(b"\n\n")[2]
+                for line, rule in scan_blob(data):
+                    if len(findings) >= MAX_FINDINGS:
+                        raise ScanError("The finding limit was exceeded; coverage is incomplete.")
+                    findings.append((path, line, rule, kind, oid))
+        commits = {oid: _added_in(repo, oid) if kind == b"blob" else oid.decode()
+                   for _, _, _, kind, oid in findings}
+    except (OSError, OverflowError):
+        raise ScanError("The local Git scan could not complete.") from None
+    return History(checked, skipped, [(path, line, rule, commits[oid]) for path, line, rule, _, oid in findings])
